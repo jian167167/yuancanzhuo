@@ -4,6 +4,43 @@ import AVFoundation
 final class VideoView: UIView {
     override class var layerClass: AnyClass { AVSampleBufferDisplayLayer.self }
     var videoLayer: AVSampleBufferDisplayLayer { layer as! AVSampleBufferDisplayLayer }
+
+    /// 直接把原始触摸事件转成 scrcpy 的 down/move/up，
+    /// 这样点按、长按、拖动、两指缩放都跟手，而不会被手势识别器“吃掉”
+    var onTouch: ((Int, CGPoint, CGSize, Int) -> Void)?
+
+    private var ids: [UITouch: Int] = [:]
+    private var nextId = 1
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        send(touches, phase: 0)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        send(touches, phase: 2)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        send(touches, phase: 1)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        send(touches, phase: 1)
+    }
+
+    private func send(_ touches: Set<UITouch>, phase: Int) {
+        for t in touches {
+            var pid = ids[t]
+            if pid == nil, phase == 0 {
+                // 最多两指，id 复用 1/2
+                pid = ids.values.contains(1) ? 2 : 1
+                ids[t] = pid
+            }
+            guard let id = pid else { continue }
+            onTouch?(phase, t.location(in: self), bounds.size, id)
+            if phase == 1 { ids.removeValue(forKey: t) }
+        }
+    }
 }
 
 final class PaddingLabel: UILabel {
@@ -82,6 +119,7 @@ final class ViewController: UIViewController {
     private var selectedSerial: String?
     private var connected = false
     private var isFullscreen = false
+    private var wantConnected = false
 
     private let qualityValues = ["low", "mid", "high"]
 
@@ -93,15 +131,29 @@ final class ViewController: UIViewController {
 
         client.onStatus = { [weak self] text in
             guard let self = self else { return }
-            if text.hasPrefix("已连接") || text.hasPrefix("就绪") {
+            if text.hasPrefix("已连接") || text.hasPrefix("就绪") || text.hasPrefix("画面切换中") {
                 self.connected = true
+                self.wantConnected = true
                 self.statusDot.backgroundColor = UIColor(red: 0.2, green: 0.85, blue: 0.4, alpha: 1)
                 self.updateConnectButton()
-                self.setSettings(visible: false)
+                if !text.hasPrefix("画面切换中") { self.setSettings(visible: false) }
             } else if text.hasPrefix("断开") || text.hasPrefix("错误") || text.hasPrefix("连接失败") {
                 self.connected = false
                 self.statusDot.backgroundColor = UIColor(white: 0.45, alpha: 1)
                 self.updateConnectButton()
+                self.toast(text)
+            }
+        }
+
+        client.onClosed = { [weak self] in
+            guard let self = self, self.wantConnected, self.connected else { return }
+            self.connected = false
+            self.statusDot.backgroundColor = UIColor(white: 0.45, alpha: 1)
+            self.updateConnectButton()
+            self.toast("连接中断，正在重连…")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self = self, self.wantConnected else { return }
+                self.client.reconnect()
             }
         }
 
@@ -122,6 +174,17 @@ final class ViewController: UIViewController {
 
     override var prefersStatusBarHidden: Bool { true }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { [.bottom] }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // 投屏时别让 iPhone 自己锁屏
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
 
     // MARK: - UI
 
@@ -149,12 +212,11 @@ final class ViewController: UIViewController {
         buildExitFullscreen()
         buildToast()
 
-        let tap = UITapGestureRecognizer(target: self, action: #selector(onTap(_:)))
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(onPan(_:)))
-        pan.maximumNumberOfTouches = 1
         container.videoView.isUserInteractionEnabled = true
-        container.videoView.addGestureRecognizer(tap)
-        container.videoView.addGestureRecognizer(pan)
+        container.videoView.isMultipleTouchEnabled = true
+        container.videoView.onTouch = { [weak self] phase, point, size, pid in
+            self?.client.sendTouch(phase: phase, point: point, in: size, pointerId: pid)
+        }
 
         buildSettingsOverlay()
     }
@@ -385,10 +447,22 @@ final class ViewController: UIViewController {
         hint.font = .systemFont(ofSize: 11)
         hint.numberOfLines = 0
 
+        let rotateButton = UIButton(type: .system)
+        rotateButton.setTitle("旋转手机屏幕", for: .normal)
+        rotateButton.setTitleColor(.white, for: .normal)
+        rotateButton.titleLabel?.font = .systemFont(ofSize: 14)
+        rotateButton.backgroundColor = UIColor(white: 0.2, alpha: 1)
+        rotateButton.layer.cornerRadius = 8
+        rotateButton.contentEdgeInsets = UIEdgeInsets(top: 9, left: 12, bottom: 9, right: 12)
+        rotateButton.addTarget(self, action: #selector(doRotate), for: .touchUpInside)
+        rotateButton.translatesAutoresizingMaskIntoConstraints = false
+        rotateButton.heightAnchor.constraint(equalToConstant: 34).isActive = true
+
         settingsCard.addArrangedSubview(title)
         settingsCard.addArrangedSubview(addrRow)
         settingsCard.addArrangedSubview(targetRow)
         settingsCard.addArrangedSubview(actionRow)
+        settingsCard.addArrangedSubview(rotateButton)
         settingsCard.addArrangedSubview(hint)
     }
 
@@ -463,7 +537,8 @@ final class ViewController: UIViewController {
                     return
                 }
                 if self.selectedSerial == nil { self.selectedSerial = items[0].0 }
-                self.deviceButton.setTitle("\(items[0].1) ·\(items[0].0.suffix(4))", for: .normal)
+                let cur = items.first { $0.0 == self.selectedSerial } ?? items[0]
+                self.deviceButton.setTitle("\(cur.1) ·\(cur.0.suffix(4))", for: .normal)
 
                 let menus = items.map { (serial, model) -> UIAction in
                     UIAction(title: "\(model) · \(serial.suffix(4))") { _ in
@@ -478,12 +553,16 @@ final class ViewController: UIViewController {
 
     @objc private func toggleConnect() {
         if connected {
+            wantConnected = false
             client.disconnect()
             connected = false
             updateConnectButton()
             return
         }
-        guard let host = resolveHost() else { return }
+        guard let host = resolveHost() else {
+            toast("先填电脑的 IP")
+            return
+        }
         let port = resolvePort()
         UserDefaults.standard.set(host, forKey: "host")
         UserDefaults.standard.set(String(port), forKey: "port")
@@ -491,10 +570,12 @@ final class ViewController: UIViewController {
 
         guard let serial = selectedSerial else {
             reloadDevices()
+            toast("还没选设备，先确认电脑上 ADB 能看到手机")
             return
         }
 
         let q = qualityValues[qualitySeg.selectedSegmentIndex]
+        wantConnected = true
         client.connect(host: host, port: port, serial: serial, quality: q, token: resolveToken())
         connected = true
         updateConnectButton()
@@ -504,6 +585,8 @@ final class ViewController: UIViewController {
         UserDefaults.standard.set(qualitySeg.selectedSegmentIndex, forKey: "qualityIndex")
         guard connected, let host = resolveHost(), let serial = selectedSerial else { return }
         let q = qualityValues[qualitySeg.selectedSegmentIndex]
+        wantConnected = true
+        toast("切换画质中，约 10 秒")
         client.disconnect()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             guard let self = self else { return }
@@ -547,7 +630,6 @@ final class ViewController: UIViewController {
             break
         }
     }
-
     // MARK: - 文字输入 / 截图
 
     private func toast(_ s: String) {
@@ -600,9 +682,13 @@ final class ViewController: UIViewController {
             if let data = data,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                (obj["ok"] as? Bool) == false {
-                msg = "失败：" + ((obj["error"] as? String) ?? "请检查 ADBKeyboard")
+                msg = "失败：" + ((obj["error"] as? String) ?? "请检查投屏连接")
             } else if data == nil {
                 msg = "发送失败"
+            } else if let data = data,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let how = obj["method"] as? String, how == "clipboard" {
+                msg = "已通过剪贴板粘贴"
             }
             DispatchQueue.main.async { self.toast(msg) }
         }.resume()
@@ -639,4 +725,12 @@ final class ViewController: UIViewController {
     @objc private func doPower() { client.sendPower() }
     @objc private func doVolUp() { client.sendVolumeUp() }
     @objc private func doVolDown() { client.sendVolumeDown() }
+
+    @objc private func doRotate() {
+        guard connected else {
+            toast("先连接设备")
+            return
+        }
+        client.sendRotate()
+    }
 }
