@@ -23,6 +23,11 @@ final class StreamClient {
     private var sps: Data?
     private var pps: Data?
 
+    /// 换分辨率（手机横屏/分屏）后必须先等到新的 SPS/PPS，否则解码器会用旧参数解新画面
+    private var awaitingConfig = true
+    private var lastParams: (host: String, port: Int, serial: String, quality: String, token: String)?
+    var onClosed: (() -> Void)?
+
     private(set) var videoSize = CGSize(width: 576, height: 1280)
     private(set) var deviceSize = CGSize(width: 1080, height: 2400)
 
@@ -41,6 +46,8 @@ final class StreamClient {
 
     func connect(host: String, port: Int, serial: String, quality: String = "mid", token: String = "") {
         disconnect()
+        lastParams = (host, port, serial, quality, token)
+        awaitingConfig = true
 
         var comps = URLComponents()
         comps.scheme = "ws"
@@ -76,7 +83,19 @@ final class StreamClient {
         session?.invalidateAndCancel()
         session = nil
         formatDesc = nil
+        awaitingConfig = true
         demux.reset()
+    }
+
+    /// 掉线后用上一次的参数重连
+    func reconnect() {
+        guard let p = lastParams else { return }
+        connect(host: p.host, port: p.port, serial: p.serial, quality: p.quality, token: p.token)
+    }
+
+    private func flushLayer() {
+        let layer = displayLayer
+        videoQueue.async { layer.flush() }
     }
 
     private func receiveLoop() {
@@ -95,6 +114,7 @@ final class StreamClient {
                 self.receiveLoop()
             case .failure(let error):
                 self.report("断开连接：\(error.localizedDescription)")
+                DispatchQueue.main.async { self.onClosed?() }
             }
         }
     }
@@ -108,18 +128,38 @@ final class StreamClient {
 
         switch type {
         case "meta":
-            if let w = obj["videoW"] as? Int, let h = obj["videoH"] as? Int {
+            var restart = (obj["restart"] as? Bool) ?? false
+            if let w = obj["videoW"] as? Int, let h = obj["videoH"] as? Int, w > 0, h > 0 {
+                if Int(videoSize.width) != w || Int(videoSize.height) != h {
+                    restart = true
+                }
                 videoSize = CGSize(width: w, height: h)
             }
-            if let w = obj["deviceW"] as? Int, let h = obj["deviceH"] as? Int {
+            if let w = obj["deviceW"] as? Int, let h = obj["deviceH"] as? Int, w > 0, h > 0 {
                 deviceSize = CGSize(width: w, height: h)
-                DispatchQueue.main.async { self.onVideoSize?(self.videoSize) }
             }
-            report("已连接 \(Int(videoSize.width))×\(Int(videoSize.height))")
-            DispatchQueue.main.async { self.onStatus?("已连接") }
+            if restart {
+                // 手机转向或换了分辨率：解码参数全部作废，等新的 SPS/PPS 重建
+                awaitingConfig = true
+                formatDesc = nil
+                sps = nil
+                pps = nil
+                flushLayer()
+            }
+            DispatchQueue.main.async {
+                self.onVideoSize?(self.videoSize)
+                self.onStatus?(restart ? "画面切换中…" : "已连接 \(Int(self.videoSize.width))×\(Int(self.videoSize.height))")
+            }
         case "status":
             if let msg = obj["msg"] as? String {
-                report(msg == "ready" ? "就绪" : msg)
+                if msg == "ready" {
+                    report("就绪")
+                } else if msg == "stream-lost" {
+                    report("断开连接：电脑端视频流中断")
+                    DispatchQueue.main.async { self.onClosed?() }
+                } else {
+                    report(msg)
+                }
             }
         case "error":
             if let msg = obj["msg"] as? String {
@@ -186,10 +226,10 @@ final class StreamClient {
 
         if status == noErr, let d = desc {
             formatDesc = d
+            awaitingConfig = false
             let dims = CMVideoFormatDescriptionGetDimensions(d)
             videoSize = CGSize(width: Int(dims.width), height: Int(dims.height))
-            let layer = displayLayer
-            videoQueue.async { layer.flush() }
+            flushLayer()
             DispatchQueue.main.async {
                 self.onStatus?("已连接 \(Int(dims.width))×\(Int(dims.height))")
                 self.onVideoSize?(self.videoSize)
@@ -199,7 +239,7 @@ final class StreamClient {
 
     /// Annex B → AVCC（长度前缀），封装 CMSampleBuffer 送显
     private func feed(_ data: Data, isKey: Bool) {
-        guard let fmt = formatDesc else { return }
+        guard !awaitingConfig, let fmt = formatDesc else { return }
         let avcc = AnnexBConverter.toAVCC(data, stripParameterSets: true)
         guard !avcc.isEmpty else { return }
 
@@ -284,7 +324,7 @@ final class StreamClient {
         t.send(.string(text)) { _ in }
     }
 
-    func sendTouch(phase: Int, point: CGPoint, in size: CGSize) {
+    func sendTouch(phase: Int, point: CGPoint, in size: CGSize, pointerId: Int = 1) {
         guard size.width > 0, size.height > 0 else { return }
         let nx = max(0, min(1, point.x / size.width))
         let ny = max(0, min(1, point.y / size.height))
@@ -294,7 +334,13 @@ final class StreamClient {
             "x": Int(nx * deviceSize.width),
             "y": Int(ny * deviceSize.height),
             "p": 1,
+            "pid": pointerId,
         ])
+    }
+
+    /// 旋转手机屏幕（scrcpy TYPE_ROTATE_DEVICE）
+    func sendRotate() {
+        send(["t": "rotate"])
     }
 
     func sendKey(_ keycode: Int) {
